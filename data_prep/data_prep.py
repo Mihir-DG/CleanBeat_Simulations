@@ -128,7 +128,6 @@ class DataPrep:
 
         return None
 
-
     def load_mitdb_data(
         self,
         dataset: list[str | int] | None,
@@ -285,7 +284,37 @@ class DataPrep:
         self.validation_noise_split = validation_noise_split
         self.testing_noise_split = testing_noise_split
         return validation_noise_split, testing_noise_split
-        
+
+    def draw_noise_piece(self, source: str, split_pool: dict, max_retries: int = 16):
+            win_len = self.WIN_SEC
+            entry = split_pool[source]
+            z_split = entry["z_split"]          # (2, M), float64
+            split_start, _ = entry["bounds"]
+            ch_count, total_len = z_split.shape
+
+            if total_len < win_len:
+                raise ValueError(f"Noise split '{source}' too short ({total_len}) for window ({win_len}).")
+
+            max_start = total_len - win_len
+            for attempt in range(max_retries + 1):
+                ch_idx = int(np.random.Generator.integers(0, 2))
+                start_local = int(rng.integers(0, max_start + 1))
+                piece = z_split[ch_idx, start_local : start_local + win_len].copy()
+                piece -= np.mean(piece)
+
+                if np.isfinite(piece).all() and np.any(piece != 0.0):
+                    meta = {
+                        "source": source,
+                        "channel": ch_idx,
+                        "start_local": start_local,
+                        "start_global": int(split_start + start_local),
+                        "length": int(win_len),
+                        "retries": attempt,
+                    }
+                    return piece, meta
+
+            raise RuntimeError(f"Failed to draw non-degenerate piece for '{source}' after {max_retries} retries.")
+
     def eval_noise_source_ranges(self):
         source_rms = {}
         for source in self.SOURCES:
@@ -1036,6 +1065,7 @@ class DataPrep:
             self.inspect_windows(qrs_measured, dataset, out_prefix=f"gateD_audit_{split_name}")
 
         return kept_windows
+
 
 
 x = DataPrep("testprep.cfg")
