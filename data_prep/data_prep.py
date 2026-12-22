@@ -285,36 +285,66 @@ class DataPrep:
         self.testing_noise_split = testing_noise_split
         return validation_noise_split, testing_noise_split
 
-    def draw_noise_piece(self, source: str, split_pool: dict, max_retries: int = 16):
-            win_len = self.WIN_SEC
-            entry = split_pool[source]
-            z_split = entry["z_split"]          # (2, M), float64
-            split_start, _ = entry["bounds"]
-            ch_count, total_len = z_split.shape
+    def draw_noise_piece(self, source: str, split_pool: dict, rms_floor: float = 0.25):
 
-            if total_len < win_len:
-                raise ValueError(f"Noise split '{source}' too short ({total_len}) for window ({win_len}).")
+        N = int(round(self.WIN_SEC * self.FS))
+        max_redraws = 20
+        entry = split_pool[source]
+        z_split = entry["z_split"] # (2, M), float64, unit-RMS per split
+        a, b = entry["bounds"] # global [a, b)
+        M = b - a
 
-            max_start = total_len - win_len
-            for attempt in range(max_retries + 1):
-                ch_idx = int(np.random.Generator.integers(0, 2))
-                start_local = int(rng.integers(0, max_start + 1))
-                piece = z_split[ch_idx, start_local : start_local + win_len].copy()
-                piece -= np.mean(piece)
+        if z_split.shape[1] != M:
+            raise ValueError(f"Bounds mismatch for '{source}': bounds=({a}, {b}) -> {M}, " f"z_split has length {z_split.shape[1]}.")
+        if M < N:
+            raise ValueError(f"Noise split '{source}' too short ({M}) for window ({N}).")
 
-                if np.isfinite(piece).all() and np.any(piece != 0.0):
-                    meta = {
-                        "source": source,
-                        "channel": ch_idx,
-                        "start_local": start_local,
-                        "start_global": int(split_start + start_local),
-                        "length": int(win_len),
-                        "retries": attempt,
-                    }
-                    return piece, meta
+        near_silent_fallback = False
+        redraws = 0
 
-            raise RuntimeError(f"Failed to draw non-degenerate piece for '{source}' after {max_retries} retries.")
+        for attempt in range(max_redraws + 1):
+            ch = int(np.random.Generator.integers(0, 2))
+            start = int(np.random.Generator.integers(a, b - N + 1))  # inclusive upper bound
+            local_start = start - a
+            u = z_split[ch, local_start : local_start + N].copy()
 
+            u_centered = u - np.mean(u)
+            piece_rms = float(self.rms(u_centered))
+
+            if piece_rms >= rms_floor and np.isfinite(u_centered).all():
+                meta = {
+                    "source": source,
+                    "channel": ch,
+                    "start": start,
+                    "local_start": local_start,
+                    "length": N,
+                    "win_sec": float(self.WIN_SEC),
+                    "piece_rms_pre_center": float(self.rms(u)),
+                    "piece_rms_centered": piece_rms,
+                    "redraws": redraws,
+                    "near_silent_fallback": False,
+                }
+                return u_centered, meta
+
+            if attempt < max_redraws:
+                redraws += 1
+            else:
+                near_silent_fallback = True
+                meta = {
+                    "source": source,
+                    "channel": ch,
+                    "start": start,
+                    "local_start": local_start,
+                    "length": N,
+                    "win_sec": float(self.WIN_SEC),
+                    "piece_rms_pre_center": float(self.rms(u)),
+                    "piece_rms_centered": piece_rms,
+                    "redraws": redraws,
+                    "near_silent_fallback": True,
+                }
+                return u_centered, meta
+    
+    
     def eval_noise_source_ranges(self):
         source_rms = {}
         for source in self.SOURCES:
