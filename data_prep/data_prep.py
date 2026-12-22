@@ -44,6 +44,9 @@ class DataPrep:
         self.VALIDATION_SET: list | None = None
         self.TESTING_SET: list | None = None
         self.NOISE_SOURCE_RANGES: dict | None = None
+        self.VALIDATION_NOISE_SPLIT: dict | None = None
+        self.TESTING_NOISE_SPLIT: dict | None = None
+        self.MAINS_HZ = 60
 
         self.read_constants()
         validation_dataset = self.load_mitdb_data(self.VALIDATION_SET)
@@ -59,9 +62,30 @@ class DataPrep:
         print(len(validation_windows), len(validation_gate_a_passed), len(validation_gate_b_passed), len(validation_gate_c_passed), len(validation_gate_d_passed))
         self.inspect_windows(validation_qrs_measured_windows, validation_dataset)        
         """
-        self.create_ecg_windows("testing", testing_dataset)
+        #self.create_ecg_windows("testing", testing_dataset)
+        self.prep_noise_splits()
+        print(self.NOISE_SOURCE_RANGES)
+
     def _record_path(self, rec: str) -> str:
         return str(self.mitdb_path / str(rec))
+
+    def _db_ratio(self, a, b, is_power: bool = True):
+        if is_power:
+            scale = 10
+        else:
+            scale = 20
+        return scale * np.log10(a / b)
+
+    def _power_to_db(power, eps: float = 1e-30):
+        """Power ratio to decibels: 10 * log10(power)."""
+        p = np.asarray(power, dtype=np.float64)
+        return 10.0 * np.log10(np.maximum(p, eps))
+
+    def _snr_db(signal_power, noise_power, eps: float = 1e-30):
+        """SNR in dB from signal and noise powers."""
+        s = np.asarray(signal_power, dtype=np.float64)
+        n = np.asarray(noise_power, dtype=np.float64)
+        return 10.0 * np.log10(np.maximum(s, eps) / np.maximum(n, eps))
 
     def resolve_lead_channel(self, rec: str) -> tuple[int, wfdb.Record | wfdb.Header]:
         target = (self.LEAD or "").strip().strip('"').upper()
@@ -167,6 +191,100 @@ class DataPrep:
                 }
         self.NOISE_SOURCE_RANGES = noise_source_ranges
         return noise_source_ranges
+    
+    def _make_notch_filter(f0: float, fs: float, q: float = 30.0):
+        """Return transfer-function coefficients (b, a) for a 2nd-order IIR notch."""
+        return signal.iirnotch(w0=f0, Q=q, fs=fs)
+
+    def _apply_zero_phase_notches(z, fs: float, freqs=[60.0, 120.0], q: float = 30.0):
+        """Apply zero-phase IIR notch filters sequentially to a 1D float64 array."""
+        y = z.copy()
+        for f0 in freqs:
+            b, a = make_notch_filter(f0, fs=fs, q=q)
+            y = signal.filtfilt(b, a, y, padlen=min(len(y) - 1, 3 * max(len(a), len(b))))
+        return y
+
+    def prep_noise_splits(self):
+        if self.NOISE_SOURCE_RANGES is None:
+            self.generate_master_noise_source_ranges()
+
+        validation_noise_split = {}
+        testing_noise_split = {}
+        nperseg = 1024
+        search_range = 5  # Hz
+        target_freqz = [self.MAINS_HZ, self.MAINS_HZ * 2]  # Hz
+        for source in self.NOISE_SOURCE_RANGES:
+            hdr = wfdb.rdheader(self._noise_record_path(source))
+            sig_names = hdr.sig_name
+            L = hdr.sig_len
+            source_path = self._noise_record_path(source)
+            rec_data_ch0 = wfdb.rdrecord(source_path, sampto=L, channels=[0])
+            rec_data_ch1 = wfdb.rdrecord(source_path, sampto=L, channels=[1])
+            ch0_raw = np.asarray(rec_data_ch0.p_signal, dtype=np.float64).flatten()
+            ch1_raw = np.asarray(rec_data_ch1.p_signal, dtype=np.float64).flatten()
+            splits = (
+                (
+                    "validation",
+                    self.NOISE_SOURCE_RANGES[source]["validation_start"],
+                    self.NOISE_SOURCE_RANGES[source]["validation_end"],
+                    validation_noise_split,
+                ),
+                (
+                    "test",
+                    self.NOISE_SOURCE_RANGES[source]["testing_start"],
+                    self.NOISE_SOURCE_RANGES[source]["testing_end"],
+                    testing_noise_split,
+                ),
+            )
+            for split_name, start_idx, end_idx, out_dict in splits:
+                ch_data_arr = [ch0_raw[start_idx:end_idx].copy(), ch1_raw[start_idx:end_idx].copy(),]
+                ch_out_data_arr = []
+                notch_applied = []
+
+                # remove powerline hum [60, 120 Hz spikes]
+                for ch_data in ch_data_arr:
+                    ch_f, ch_Pxx = signal.welch(ch_data, fs=self.FS, window="hann", nperseg=nperseg)
+                    delta_f = self.FS / nperseg
+                    applied_freqs = []
+                    cur_ch_data = ch_data
+                    for freq in target_freqz:
+                        target_freq_ind = int(freq // delta_f)
+                        search_offset_inds = int(search_range // delta_f)
+                        lo = max(0, target_freq_ind - search_offset_inds)
+                        hi = min(len(ch_Pxx), target_freq_ind + search_offset_inds)
+                        local_idx = target_freq_ind - lo
+                        Pxx_neighborhood = ch_Pxx[lo:hi]
+                        neighborhood_median = np.median(np.delete(Pxx_neighborhood, local_idx))
+                        assert ch_Pxx[target_freq_ind] == Pxx_neighborhood[local_idx]
+                        prominence = self._db_ratio(ch_Pxx[target_freq_ind], neighborhood_median)
+                        if prominence > 10:
+                            cur_ch_data = self._apply_zero_phase_notches(cur_ch_data, fs=self.FS, freqs=[freq], q=30)
+                            applied_freqs.append(freq)
+                            print("alert: notch was applied ruh roh to remove powerline hum in noise prep (def prep_noise_splits)")
+                    ch_out_data_arr.append(cur_ch_data)
+                    notch_applied.append(applied_freqs)
+                ch0_data, ch1_data = ch_out_data_arr[0], ch_out_data_arr[1]
+
+                # removing mean (z <- z - mean(z))
+                ch0_data = ch0_data - np.mean(ch0_data)
+                ch1_data = ch1_data - np.mean(ch1_data)
+
+                # RMS normalization (z <- z / rms(z))
+                sigma_split_ch0 = self.rms(ch0_data)
+                ch0_data = ch0_data / sigma_split_ch0
+                sigma_split_ch1 = self.rms(ch1_data)
+                ch1_data = ch1_data / sigma_split_ch1
+
+                out_dict[source] = {
+                    "bounds": (start_idx, end_idx),
+                    "z_split": np.stack([ch0_data, ch1_data], axis=0),
+                    "sigma_split": [sigma_split_ch0, sigma_split_ch1],
+                    "notch_applied": notch_applied,
+                }
+
+        self.validation_noise_split = validation_noise_split
+        self.testing_noise_split = testing_noise_split
+        return validation_noise_split, testing_noise_split
         
     def eval_noise_source_ranges(self):
         source_rms = {}
@@ -918,7 +1036,6 @@ class DataPrep:
             self.inspect_windows(qrs_measured, dataset, out_prefix=f"gateD_audit_{split_name}")
 
         return kept_windows
-
 
 
 x = DataPrep("testprep.cfg")
